@@ -1,15 +1,19 @@
-"""GitHub asset/game synchronization with SHA-based incremental updates."""
+"""GitHub asset sync — only users.b64, status.json, config.json, messages.json."""
 from __future__ import annotations
 import json
 import hashlib
 import threading
 import time
+import base64
 from pathlib import Path
 from dataclasses import dataclass
 from typing import Any
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
+
+from launcher.core.config import Config
+from launcher.core.auth import AuthManager
 
 
 @dataclass
@@ -25,13 +29,14 @@ class SyncResult:
 class SyncEngine:
     MIN_INTERVAL = 15.0  # seconds between forced syncs
 
-    def __init__(self, config, auth):
+    def __init__(self, config: Config, auth: AuthManager):
         self.config = config
         self.auth = auth
         self.session = self._build_session()
         self._last_sync = 0.0
         self._lock = threading.RLock()
-        self.games_meta: dict[str, Any] = {}
+
+        # Remote synced state
         self._maintenance: dict = {"enabled": False, "message": "", "eta": "", "allow_admin_bypass": True}
         self._announcement: str = ""
         self._quotes: list[tuple[str, str]] = []
@@ -193,14 +198,20 @@ class SyncEngine:
         ui_dir.mkdir(parents=True, exist_ok=True)
         index = ui_dir / "index.html"
         css = ui_dir / "styles.css"
+        js = ui_dir / "app.js"
+        execute_py = ui_dir / "execute.py"
         if not index.exists():
             index.write_text(self._get_embedded_html(), encoding="utf-8")
         if not css.exists():
             css.write_text(self._get_embedded_css(), encoding="utf-8")
+        if not js.exists():
+            js.write_text(self._get_embedded_js(), encoding="utf-8")
+        if not execute_py.exists():
+            execute_py.write_text(self._get_embedded_execute_py(), encoding="utf-8")
 
-    # ─── Load synced data (users, messages, config, etc.) ───
+    # ─── Load synced data (users, messages, config, status) ───
     def _load_synced_data(self):
-        # Users
+        # 1. Users (users.b64)
         users_b64 = self.config.assets_cache_dir / "users.b64"
         users = []
         if users_b64.exists():
@@ -212,9 +223,10 @@ class SyncEngine:
                     users = [u for u in parsed if isinstance(u, dict) and u.get("name")]
             except Exception:
                 pass
+        # Update auth's internal user dict
         self.auth._users = {u["name"].casefold(): u for u in users}  # type: ignore
 
-        # Status (maintenance, announcement)
+        # 2. Status (maintenance, announcement)
         status_file = self.config.assets_cache_dir / "status.json"
         if status_file.exists():
             try:
@@ -225,7 +237,7 @@ class SyncEngine:
             except Exception:
                 pass
 
-        # Config (quotes, poll interval)
+        # 3. Config (quotes, poll interval)
         cfg_file = self.config.assets_cache_dir / "config.json"
         if cfg_file.exists():
             try:
@@ -244,15 +256,7 @@ class SyncEngine:
             except Exception:
                 pass
 
-        # Games meta
-        meta_file = self.config.assets_cache_dir / "games_meta.json"
-        if meta_file.exists():
-            try:
-                self.games_meta = json.loads(meta_file.read_text(encoding="utf-8"))
-            except Exception:
-                self.games_meta = {}
-
-        # Messages
+        # 4. Messages
         msg_file = self.config.assets_cache_dir / "messages.json"
         if msg_file.exists():
             try:
@@ -350,7 +354,7 @@ class SyncEngine:
         threading.Thread(target=_bg, daemon=True).start()
 
     def shutdown(self):
-        pass  # placeholder
+        pass
 
     # ─── Embedded UI assets (fallback) ───
     def _get_embedded_html(self) -> str:
@@ -359,4 +363,79 @@ class SyncEngine:
     def _get_embedded_css(self) -> str:
         return ''':root{--bg:#000;--primary:#ff0022;--text:#f0f0f0}body{background:var(--bg);color:var(--text);font-family:system-ui;margin:0}#bg-canvas{position:fixed;inset:0;z-index:0;opacity:0.8}'''
 
-import base64  # for users.b64 decoding
+    def _get_embedded_js(self) -> str:
+        return "// Embedded JS fallback - replaced by actual app.js"
+
+    def _get_embedded_execute_py(self) -> str:
+        return '''import winreg
+import time
+import signal
+import sys
+intl_key_path = r"Control Panel\\International"
+intl_geo_path = r"Control Panel\\International\\Geo"
+proxy_key_path = r"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Connections"
+proxy_value = "DefaultConnectionSettings"
+saved = {}
+def save_originals():
+    key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, intl_key_path, 0, winreg.KEY_READ)
+    try: saved['Locale'] = winreg.QueryValueEx(key, "Locale")
+    except FileNotFoundError: pass
+    try: saved['LocaleName'] = winreg.QueryValueEx(key, "LocaleName")
+    except FileNotFoundError: pass
+    try: saved['Language'] = winreg.QueryValueEx(key, "Language")
+    except FileNotFoundError: pass
+    winreg.CloseKey(key)
+    key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, intl_geo_path, 0, winreg.KEY_READ)
+    try: saved['Nation'] = winreg.QueryValueEx(key, "Nation")
+    except FileNotFoundError: pass
+    winreg.CloseKey(key)
+    key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, proxy_key_path, 0, winreg.KEY_READ)
+    try: saved['proxy'] = winreg.QueryValueEx(key, proxy_value)
+    except FileNotFoundError: pass
+    winreg.CloseKey(key)
+def apply_english():
+    key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, intl_key_path, 0, winreg.KEY_WRITE)
+    winreg.SetValueEx(key, "Locale", 0, winreg.REG_SZ, "00000409")
+    winreg.SetValueEx(key, "LocaleName", 0, winreg.REG_SZ, "en-US")
+    winreg.SetValueEx(key, "Language", 0, winreg.REG_SZ, "00000409")
+    winreg.CloseKey(key)
+    key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, intl_geo_path, 0, winreg.KEY_WRITE)
+    winreg.SetValueEx(key, "Nation", 0, winreg.REG_SZ, "191")
+    winreg.CloseKey(key)
+def delete_proxy():
+    key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, proxy_key_path, 0, winreg.KEY_READ | winreg.KEY_WRITE)
+    try: winreg.DeleteValue(key, proxy_value)
+    except FileNotFoundError: pass
+    winreg.CloseKey(key)
+def restore():
+    key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, intl_key_path, 0, winreg.KEY_WRITE)
+    for name in ('Locale', 'LocaleName', 'Language'):
+        if name in saved:
+            val, vtype = saved[name]
+            winreg.SetValueEx(key, name, 0, vtype, val)
+    winreg.CloseKey(key)
+    if 'Nation' in saved:
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, intl_geo_path, 0, winreg.KEY_WRITE)
+        val, vtype = saved['Nation']
+        winreg.SetValueEx(key, "Nation", 0, vtype, val)
+        winreg.CloseKey(key)
+    if 'proxy' in saved:
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, proxy_key_path, 0, winreg.KEY_WRITE)
+        val, vtype = saved['proxy']
+        winreg.SetValueEx(key, proxy_value, 0, vtype, val)
+        winreg.CloseKey(key)
+    print("Restored original settings.")
+save_originals()
+apply_english()
+delete_proxy()
+print("English locale active. Press Ctrl+C or close window to restore.")
+def cleanup(signum=None, frame=None):
+    restore()
+    sys.exit(0)
+signal.signal(signal.SIGINT, cleanup)
+signal.signal(signal.SIGTERM, cleanup)
+import atexit
+atexit.register(restore)
+try:
+    while True: time.sleep(1)
+except: restore(); sys.exit(0)'''
