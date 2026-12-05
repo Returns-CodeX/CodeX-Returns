@@ -31,4 +31,9 @@ class SyncEngine:
         self.session = self._build_session()
         self._last_sync = 0.0
         self._lock = threading.RLock()
-        self.games_meta: dict[str
+        self.games_meta: dict[str]
+        for field_name in ("play_counts", "playtime_sec", "activity", "seen_message_ids", "metrics"):
+            if field_name in raw:
+                setattr(self._state, field_name, raw[field_name])
+        self._state._encrypted = raw.get("_encrypted", {})
+
