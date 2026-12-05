@@ -5,9 +5,6 @@ import re
 from pathlib import Path
 from dataclasses import dataclass, field, asdict
 from typing import Any, ClassVar
-from copy import deepcopy
-
-from launcher.core.state import StateManager  # forward ref handled at runtime
 
 
 @dataclass
@@ -29,6 +26,9 @@ class Config:
     minimize_to_tray: bool = True
     close_browsers_on_proxy: bool = True
     proxy_warning_acknowledged: bool = False
+
+    # Base port for game servers
+    base_port: int = 8000
 
     # Paths (resolved at runtime)
     _base_dir: Path = field(init=False, repr=False)
@@ -58,6 +58,7 @@ class Config:
                 val = val[:-4]
             setattr(self, attr, val)
 
+    # ─── Path Properties ───
     @property
     def base_dir(self) -> Path:
         return self._base_dir
@@ -86,7 +87,7 @@ class Config:
     def user_state_path(self) -> Path:
         return self._cache_dir / "launcher_state.json"
 
-    # ─── GitHub parsing ───
+    # ─── GitHub Parsing ───
     @property
     def assets_owner_repo(self) -> tuple[str, str]:
         return self._parse_github_url(self.assets_repo_url)
@@ -97,10 +98,11 @@ class Config:
 
     @staticmethod
     def _parse_github_url(url: str) -> tuple[str, str]:
-        m = re.search(r"github\.com[:/]([^/]+)/([^/]+)$", url.strip().rstrip("/").removesuffix(".git"))
+        cleaned = url.strip().rstrip("/").removesuffix(".git")
+        m = re.search(r"github\.com[:/]([^/]+)/([^/]+)$", cleaned)
         if m:
             return m.group(1), m.group(2)
-        parts = [p for p in url.split("/") if p]
+        parts = [p for p in cleaned.split("/") if p]
         if len(parts) >= 2:
             return parts[-2], parts[-1]
         raise ValueError(f"Invalid GitHub URL: {url}")
@@ -113,7 +115,6 @@ class Config:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Config":
-        # Filter only known fields
         known = {f.name for f in cls.__dataclass_fields__.values() if f.init}
         filtered = {k: v for k, v in data.items() if k in known}
         return cls(**filtered)
@@ -136,7 +137,6 @@ class Config:
         if path is None:
             path = self.user_state_path
         path.parent.mkdir(parents=True, exist_ok=True)
-        # Merge with existing state
         existing = {}
         if path.exists():
             try:
