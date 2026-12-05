@@ -1,10 +1,12 @@
-"""Game catalog, smart caching, and launch logic (fixed browser mode)."""
+"""Game catalog & launch — auto-discovers games from GitHub folder names."""
 from __future__ import annotations
 import json
 import shutil
 import hashlib
 import threading
 import time
+import sys
+import re
 from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any
@@ -28,12 +30,12 @@ class GameFile:
 @dataclass
 class Game:
     number: int
-    name: str
-    title: str = ""
+    name: str                    # folder name (e.g., "my-awesome-game")
+    title: str = ""              # formatted for display (e.g., "My Awesome Game")
     files: list[GameFile] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
     window: dict = field(default_factory=dict)
-    launch_mode: str = "web"          # web | minecraft_desktop | external
+    launch_mode: str = "web"
     no_browser: bool = False
     cached: bool = False
     plays: int = 0
@@ -49,14 +51,17 @@ class GameManager:
     MINECRAFT_NUMBER = 9999
     MINECRAFT_NAME = "Minecraft"
 
+    DEFAULT_WINDOW = {"width": 1200, "height": 800, "resizable": True}
+    BASE_TAGS = ["Web Game"]
+
     def __init__(self, config: Config, state: StateManager, sync: SyncEngine):
         self.config = config
         self.state = state
         self.sync = sync
         self._index: list[Game] = []
-        _lock = threading.RLock()
+        self._lock = threading.RLock()
 
-    # ─── Index management ───
+    # ─── Public: Load game index (auto-discover from GitHub) ───
     def load_index(self, force_refresh: bool = False) -> list[Game]:
         with self._lock:
             if self._index and not force_refresh:
@@ -73,7 +78,7 @@ class GameManager:
                 grouped = self._fetch_remote_tree()
                 names = sorted(grouped.keys(), key=str.lower)
                 games = [
-                    Game(number=idx, name=name, files=[GameFile(**f) for f in grouped[name]])
+                    self._build_game_from_folder(idx, name, grouped[name])
                     for idx, name in enumerate(names, start=1)
                 ]
                 self._save_local_index(games)
@@ -86,6 +91,7 @@ class GameManager:
                 raise RuntimeError(f"Failed to load games: {e}") from e
 
     def _fetch_remote_tree(self) -> dict[str, list[dict]]:
+        """Returns {folder_name: [file_info, ...]}"""
         owner, repo = self.config.games_owner_repo
         url = (
             f"https://api.github.com/repos/{owner}/{repo}/git/trees/"
@@ -107,11 +113,11 @@ class GameManager:
                 continue
             rel = path[len(prefix):]
             if "/" not in rel:
+                continue  # ignore files directly in files/
+            folder_name, sub_path = rel.split("/", 1)
+            if not folder_name or not sub_path:
                 continue
-            game_name, sub_path = rel.split("/", 1)
-            if not game_name or not sub_path:
-                continue
-            grouped.setdefault(game_name, []).append({
+            grouped.setdefault(folder_name, []).append({
                 "path": sub_path,
                 "sha": item.get("sha", ""),
                 "size": int(item.get("size") or 0),
@@ -120,6 +126,39 @@ class GameManager:
             grouped[name].sort(key=lambda x: x["path"])
         return grouped
 
+    def _build_game_from_folder(self, number: int, folder_name: str, files: list[dict]) -> Game:
+        """Create Game object from folder name + file list."""
+        title = self._format_title(folder_name)
+        tags = self._generate_tags(folder_name)
+        return Game(
+            number=number,
+            name=folder_name,
+            title=title,
+            files=[GameFile(**f) for f in files],
+            tags=tags,
+            window=self.DEFAULT_WINDOW.copy(),
+            launch_mode="web",
+            no_browser=False,
+        )
+
+    @staticmethod
+    def _format_title(folder_name: str) -> str:
+        """Convert folder-name to Title Case: 'my-game' → 'My Game'"""
+        # Replace separators with spaces, title-case each word
+        words = re.split(r"[-_\s]+", folder_name.strip())
+        return " ".join(w.capitalize() for w in words if w)
+
+    @staticmethod
+    def _generate_tags(folder_name: str) -> list[str]:
+        """Generate tags from folder name parts."""
+        parts = re.split(r"[-_\s]+", folder_name.lower())
+        # Filter out common words, keep unique
+        stop = {"the", "a", "an", "and", "or", "of", "game", "web", "html", "js"}
+        tags = [p.capitalize() for p in parts if p and p not in stop]
+        # Add base tag
+        return list(dict.fromkeys(tags + ["Web Game"]))[:5]  # max 5 tags
+
+    # ─── Local index cache ───
     def _load_local_index(self) -> list[Game] | None:
         path = self.config.index_cache_path
         if not path.exists():
@@ -131,6 +170,9 @@ class GameManager:
                 games.append(Game(
                     number=g["number"],
                     name=g["name"],
+                    title=g.get("title") or self._format_title(g["name"]),
+                    tags=g.get("tags") or self._generate_tags(g["name"]),
+                    window=g.get("window") or self.DEFAULT_WINDOW.copy(),
                     files=[GameFile(**f) for f in g.get("files", [])],
                 ))
             return games
@@ -140,22 +182,26 @@ class GameManager:
     def _save_local_index(self, games: list[Game]):
         try:
             data = [
-                {"number": g.number, "name": g.name, "files": [f.__dict__ for f in g.files]}
+                {
+                    "number": g.number,
+                    "name": g.name,
+                    "title": g.title,
+                    "tags": g.tags,
+                    "window": g.window,
+                    "files": [f.__dict__ for f in g.files],
+                }
                 for g in games
             ]
             self.config.index_cache_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
         except Exception:
             pass
 
+    # ─── Enrich with local state (play counts, cache status) ───
     def _enrich_cached(self, games: list[Game]) -> list[Game]:
         counts = self.state.state.play_counts
         times = self.state.state.playtime_sec
-        meta = self.sync.games_meta  # from assets/games_meta.json
 
         for g in games:
-            g.title = meta.get(g.name, {}).get("title") or g.name
-            g.tags = meta.get(g.name, {}).get("tags") or []
-            g.window = meta.get(g.name, {}).get("window") or {}
             g.cached = (self.config.games_cache_dir / g.name / "index.html").exists()
             g.plays = counts.get(str(g.number), 0)
             g.playtime_sec = times.get(str(g.number), 0.0)
@@ -186,9 +232,8 @@ class GameManager:
         if m: return f"{m}m {s}s"
         return f"{s}s"
 
-    # ─── Smart cache & launch ───
+    # ─── Smart cache & launch (unchanged logic, works with auto-discovered games) ───
     def ensure_cached(self, game: Game, force: bool = False, offline_only: bool = False) -> tuple[Path, str]:
-        """Returns (game_dir, source_string)."""
         if game.number == self.MINECRAFT_NUMBER:
             return self.config.games_cache_dir / "minecraft", "portablemc"
 
@@ -201,7 +246,6 @@ class GameManager:
                 raise RuntimeError(f"'{game.name}' not cached for offline play.")
             return dest, "Offline Cache"
 
-        # Load desired SHAs
         desired = {f.path: f.sha for f in game.files if f.path}
         cached_shas = {}
         if manifest.exists():
@@ -216,13 +260,11 @@ class GameManager:
 
         dest.mkdir(parents=True, exist_ok=True)
 
-        # Determine changed files
         changed = [
             f for f in game.files
             if f.path and (not (dest / f.path).exists() or cached_shas.get(f.path) != f.sha)
         ]
 
-        # Remove orphaned files
         if desired:
             for existing in dest.rglob("*"):
                 if existing.is_file() and existing.name != ".codex_manifest.json":
@@ -233,7 +275,6 @@ class GameManager:
         if not changed and index_html.exists():
             return dest, "Local Cache"
 
-        # Download changed files
         total = len(changed)
         done = 0
         dl_bytes = 0
@@ -250,7 +291,6 @@ class GameManager:
             )
             content = self.sync.session.get(url, timeout=60).content
 
-            # Handle LFS pointer
             lfs = self._parse_lfs(content)
             if lfs:
                 oid, size = lfs
@@ -273,14 +313,12 @@ class GameManager:
                 done += 1
                 dl_bytes += nbytes
                 cached_shas[rel] = desired.get(rel, "")
-                # Progress callback would go here
 
         manifest.write_text(json.dumps(cached_shas, indent=2), encoding="utf-8")
 
         if not index_html.exists():
             raise RuntimeError(f"'{game.name}' has no index.html after sync")
 
-        # Update metrics
         self.state.state.metrics["total_downloaded_bytes"] = (
             self.state.state.metrics.get("total_downloaded_bytes", 0) + dl_bytes
         )
@@ -290,29 +328,22 @@ class GameManager:
 
     def launch(self, game_number: int, force_redownload: bool = False,
                run_mode: str = "app", offline_only: bool = False) -> dict:
-        """Launch a game. Returns result dict for UI."""
         games = self.load_index()
         target = next((g for g in games if g.number == game_number), None)
         if not target:
             return {"ok": False, "error": f"Game #{game_number} not found"}
 
-        # Minecraft special case
         if game_number == self.MINECRAFT_NUMBER:
             return self._launch_minecraft()
 
-        # Ensure cached
         try:
             game_dir, source = self.ensure_cached(target, force_redownload, offline_only)
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
-        # Start local server
         port, url = self._start_server(game_number, target.name, game_dir)
-
-        # Record activity
         self._record_launch(target, port, source, offline_only)
 
-        # Handle run mode
         if run_mode == "browser" and not target.no_browser:
             return {
                 "ok": True,
@@ -326,7 +357,6 @@ class GameManager:
                 "source": source,
             }
         else:
-            # App mode - open in webview window
             self._open_app_window(url, target, port)
             return {
                 "ok": True,
@@ -339,7 +369,6 @@ class GameManager:
             }
 
     def _start_server(self, number: int, name: str, game_dir: Path) -> tuple[int, str]:
-        # Check existing
         for port, info in ServerManager.active_servers.items():
             if info.get("number") == number:
                 return port, info["url"]
@@ -359,11 +388,10 @@ class GameManager:
         return port, url
 
     def _record_launch(self, game: Game, port: int, source: str, offline: bool):
-        actor = "User"  # would come from auth
         self.state.increment_play(game.number)
         self.state.record_activity({
             "timestamp": time.strftime("%Y-%m-%d %I:%M:%S %p"),
-            "user": actor,
+            "user": "User",
             "number": game.number,
             "name": game.name,
             "port": port if not offline else "OFFLINE",
@@ -374,15 +402,13 @@ class GameManager:
         self.state.save()
 
     def _launch_minecraft(self) -> dict:
-        # Check portablemc
         try:
-            import subprocess
             if shutil.which("portablemc") is None:
+                import subprocess
                 subprocess.check_call([sys.executable, "-m", "pip", "install", "portablemc"])
         except Exception as e:
             return {"ok": False, "error": f"Failed to install portablemc: {e}"}
 
-        # Check Java
         if not self._has_java():
             return {
                 "ok": False,
@@ -395,7 +421,7 @@ class GameManager:
                 ),
             }
 
-        # Launch
+        import subprocess
         proc = subprocess.Popen(["portablemc", "start"])
 
         def watch():
@@ -432,10 +458,7 @@ class GameManager:
         return False
 
     def _open_app_window(self, url: str, game: Game, port: int):
-        """Open game in a new pywebview window (non-blocking)."""
-        # This is called from the main UI thread via the API bridge
-        # The actual window creation happens in the UI layer
-        pass  # Implemented in UI api.py
+        pass  # Handled by UI layer via api.py
 
     @staticmethod
     def _copy_to_clipboard(text: str) -> bool:
